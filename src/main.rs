@@ -234,23 +234,14 @@ impl fmt::Display for VSockConfig {
     }
 }
 
-/** Wait for the child process to complete, and translate its exit status into an exit code */
-fn wait_for_child(mut child: std::process::Child) -> Result<ExitCode, String> {
-    debug!("Waiting for child process {} to reveal status", child.id());
-    let status = child
-        .wait()
-        .map_err(|e| tag!("Failed to wait for command completion: {}", e))?;
-    debug!("Status received");
-
-    let status =
-        wait::WaitStatus::from_raw(unistd::Pid::from_raw(child.id() as _), status.into_raw())
-            .map_err(|_| tag!("Failed to parse child exit status"))?;
+/** Translate an exit status into an exit code */
+fn status_to_exit_code(status: wait::WaitStatus) -> Option<ExitCode> {
     match status {
-        wait::WaitStatus::Exited(_pid, code) => Ok(ExitCode::from(code as u8)),
+        wait::WaitStatus::Exited(_pid, code) => Some(ExitCode::from(code as u8)),
         wait::WaitStatus::Signaled(_pid, sig, _coredumped) => {
-            Ok(ExitCode::from(128u8.saturating_add(sig as u8)))
+            Some(ExitCode::from(128u8.saturating_add(sig as u8)))
         }
-        _ => Err(tag!("Unexpected child process exit status: {:?}", status)),
+        _ => None,
     }
 }
 
@@ -258,6 +249,7 @@ fn wait_for_child(mut child: std::process::Child) -> Result<ExitCode, String> {
 fn prune_connections(connections: &mut BTreeMap<u32, std::process::Child>, pid: nix::unistd::Pid) {
     if let Some(mut child) = connections.remove(&(pid.as_raw() as u32)) {
         debug!("Waiting for dead child {} to reveal status", child.id());
+        /* This should return immediately */
         let _ = child.wait();
         debug!("Status received");
     } else {
@@ -270,13 +262,93 @@ fn prune_connections(connections: &mut BTreeMap<u32, std::process::Child>, pid: 
     }
 }
 
-/** Wait until all processes in the set have died */
-fn wait_for_connnections(mut connections: BTreeMap<u32, std::process::Child>) {
-    while let Some((_, mut child)) = connections.pop_first() {
-        debug!("Waiting for dead child {} to reveal status", child.id());
-        let _ = child.wait();
-        debug!("Status received");
+/** Wait until all processes in the set have died. Returns Err(()) if exiting by signal.
+ * Returns the status of the `main_child` on clean completion if set, otherwise Ok(None). */
+fn wait_for_processes(
+    mut connections: BTreeMap<u32, std::process::Child>,
+    mut main_child: Option<std::process::Child>,
+    pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
+) -> Result<Option<ExitCode>, ()> {
+    if let Some(c) = &main_child {
+        debug!(
+            "Waiting for {} connection handlers, and main child {} to exit.",
+            connections.len(),
+            c.id()
+        );
+    } else {
+        debug!(
+            "Waiting for {} connection handlers to exit.",
+            connections.len()
+        );
     }
+
+    let mut main_status = None;
+    loop {
+        loop {
+            let res = wait::waitid(
+                wait::Id::All,
+                wait::WaitPidFlag::WEXITED
+                    | wait::WaitPidFlag::WNOHANG
+                    | wait::WaitPidFlag::WNOWAIT,
+            );
+            match res {
+                Ok(status) => {
+                    let pid = match status {
+                        wait::WaitStatus::Exited(pid, _code) => pid,
+                        wait::WaitStatus::Signaled(pid, _signal, _bool) => pid,
+                        wait::WaitStatus::StillAlive => {
+                            break;
+                        }
+                        _ => {
+                            panic!("Unexpected process status: {:?}", status);
+                        }
+                    };
+                    if let Some(ref mut c) = main_child {
+                        if pid.as_raw() as u32 == c.id() {
+                            let status = c.wait().expect("Command status should not change");
+                            debug!("Main command has exited");
+
+                            let exit = wait::WaitStatus::from_raw(pid, status.into_raw())
+                                .ok()
+                                .and_then(status_to_exit_code)
+                                .unwrap_or_else(|| {
+                                    error!("Unexpected child process exit status: {:?}", status);
+                                    ExitCode::FAILURE
+                                });
+                            main_status = Some(exit);
+                            main_child = None;
+                            continue;
+                        }
+                    }
+                    prune_connections(&mut connections, pid);
+                }
+                Err(Errno::ECHILD) => {
+                    /* no children to wait for; can happen if no command is run */
+                    break;
+                }
+                Err(errno) => {
+                    assert!(errno == Errno::EINTR);
+                    break;
+                }
+            }
+        }
+
+        if connections.is_empty() && main_child.is_none() {
+            break;
+        }
+
+        let res = nix::poll::ppoll(&mut [], None, Some(pollmask));
+        if signal_received.load(Ordering::Relaxed) {
+            debug!("Received SIGINT or SIGTERM");
+            return Err(());
+        }
+
+        if let Err(errno) = res {
+            assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
+        }
+    }
+    Ok(main_status)
 }
 
 /** Create the argument list for `waypipe client-conn` or `waypipe server-conn`
@@ -362,7 +434,7 @@ fn handle_server_conn(
     wayland_fd: OwnedFd,
     opts: &Options,
     wire_version_override: Option<u32>,
-) -> Result<(), String> {
+) -> Result<(signal::SigSet, &'static AtomicBool), String> {
     /* Note: the last 12 bytes of the header will stay at zero. They would
      * only need be set to a unique (random) value if reconnection support were
      * implemented. */
@@ -419,7 +491,8 @@ fn handle_server_conn(
         false,
         pollmask,
         signal_received,
-    )
+    )?;
+    Ok((pollmask, signal_received))
 }
 
 /** Connect to a socket (and possibly unlink its path); the socket fd returned is
@@ -913,9 +986,19 @@ fn run_server_oneshot(
 
     let link_fd = socket_connect(socket_path, cwd, false, unlink_at_end)?;
 
-    handle_server_conn(link_fd, sock1, options, None)?;
+    let (mut pollmask, signal_received) = handle_server_conn(link_fd, sock1, options, None)?;
 
-    let exit = wait_for_child(cmd_child)?;
+    setup_sigchld_handler()?;
+    pollmask.remove(signal::SIGCHLD);
+    let exit = if !signal_received.load(Ordering::Relaxed) {
+        match wait_for_processes(BTreeMap::new(), Some(cmd_child), pollmask, signal_received) {
+            Ok(Some(status)) => status,
+            Ok(None) => unreachable!(),
+            Err(()) => ExitCode::FAILURE,
+        }
+    } else {
+        ExitCode::FAILURE
+    };
     debug!("Done");
     Ok(exit)
 }
@@ -1329,7 +1412,7 @@ fn run_server_inner(
         .thread_set_mask()
         .map_err(|x| tag!("Failed to set sigmask: {}", x))?;
 
-    let cmd_child = command
+    let mut cmd_child = command
         .spawn()
         .map_err(|x| tag!("Failed to run program {:?}: {}", command_with_args[0], x))?;
     let cmd_child_pid = cmd_child.id();
@@ -1374,9 +1457,18 @@ fn run_server_inner(
                     };
                     if let Some(pid) = opid {
                         if pid.as_raw() as u32 == cmd_child_pid {
-                            let ret = wait_for_child(cmd_child)?;
+                            let status = cmd_child.wait().expect("Command status should not change");
+
+                            let exit = wait::WaitStatus::from_raw(pid, status.into_raw())
+                            .ok()
+                            .and_then(status_to_exit_code)
+                            .unwrap_or_else(|| {
+                                error!("Unexpected child process exit status: {:?}", status);
+                                ExitCode::FAILURE
+                            });
+
                             debug!("Exiting, main command has stopped");
-                            return Ok(ret);
+                            return Ok(exit);
                         }
                         let mut found = false;
                         if let Some(ref mut xchild) = opt_xchild {
@@ -1534,7 +1626,7 @@ fn run_server_multi(
     let mut conn_strings = Vec::new();
     let conn_args = build_connection_command(&mut conn_strings, socket_path, options, false, false);
 
-    let (origmask, pollmask, signal_received) = setup_siginterm_handler()?;
+    let (origmask, mut pollmask, signal_received) = setup_siginterm_handler()?;
 
     let (display_socket, sock_cleanup) = unix_socket_create_and_bind(
         &PathBuf::from(display),
@@ -1598,7 +1690,7 @@ fn run_server_multi(
     };
     /* Unlink the Wayland display socket that was created */
     drop(sock_cleanup);
-    let exit = match res {
+    let mut exit = match res {
         Err(err) => {
             if let Err(e) = sock_err {
                 error!("While cleaning up: {}", e);
@@ -1611,8 +1703,12 @@ fn run_server_multi(
 
     debug!("Shutting down");
     // Wait for subprocesses to exit
+
     if !signal_received.load(Ordering::Relaxed) {
-        wait_for_connnections(connections);
+        pollmask.remove(signal::SIGCHLD);
+        if wait_for_processes(connections, None, pollmask, signal_received).is_err() {
+            exit = ExitCode::FAILURE;
+        }
     }
     debug!("Done");
     Ok(exit)
@@ -1754,10 +1850,16 @@ fn run_client_oneshot(
 
     handle_client_conn(link_fd, wayland_fd, options)?;
 
-    let exit = if let Some(child) = cmd_child {
-        wait_for_child(child)?
+    let signal_exit = signal_received.load(Ordering::Relaxed);
+    let exit = if signal_exit {
+        ExitCode::FAILURE
     } else {
-        ExitCode::SUCCESS
+        pollmask.remove(signal::SIGCHLD);
+        match wait_for_processes(BTreeMap::new(), cmd_child, pollmask, signal_received) {
+            Ok(Some(status)) => status,
+            Ok(None) => ExitCode::SUCCESS,
+            Err(()) => ExitCode::FAILURE,
+        }
     };
     debug!("Done");
     Ok(exit)
@@ -1768,7 +1870,7 @@ extern "C" fn noop_signal_handler(_: i32) {}
 
 /** Inner function for `run_client_multi`, used to ensure its cleanup always runs.
  *
- * Returns Ok(None) if exiting due to signal, Ok(Some) if cmd_child exists and died.
+ * Returns Ok(None) if exiting due to signal, Ok(Some(ExitCode)) if cmd_child exists and died.
  */
 fn run_client_inner(
     channel_socket: &OwnedFd,
@@ -1779,7 +1881,7 @@ fn run_client_inner(
     origmask: signal::SigSet,
     mut pollmask: signal::SigSet,
     signal_received: &AtomicBool,
-) -> Result<Option<std::process::Child>, String> {
+) -> Result<Option<ExitCode>, String> {
     socket::listen(&channel_socket, socket::Backlog::MAXCONN)
         .map_err(|x| tag!("Failed to listen to socket: {}", x))?;
 
@@ -1820,7 +1922,7 @@ fn run_client_inner(
         .map_err(|x| tag!("Failed to lookup path to own executable: {}", x))?
         .into_os_string();
 
-    'outer: loop {
+    loop {
         /* Handle any child process exits (including the case where cmd_child exited immediately)*/
         loop {
             let res = wait::waitid(
@@ -1830,34 +1932,34 @@ fn run_client_inner(
                     | wait::WaitPidFlag::WNOWAIT,
             );
             match res {
-                Ok(status) => match status {
-                    wait::WaitStatus::Exited(pid, _code) => {
-                        if let Some(ref mut c) = cmd_child {
-                            if pid.as_raw() as u32 == c.id() {
-                                let _ = c.wait();
-                                debug!("Exiting, main command has stopped");
-                                break 'outer;
-                            }
+                Ok(status) => {
+                    let pid = match status {
+                        wait::WaitStatus::Exited(pid, _code) => pid,
+                        wait::WaitStatus::Signaled(pid, _signal, _bool) => pid,
+                        wait::WaitStatus::StillAlive => {
+                            break;
                         }
-                        prune_connections(connections, pid);
-                    }
-                    wait::WaitStatus::Signaled(pid, _signal, _bool) => {
-                        if let Some(ref mut c) = cmd_child {
-                            if pid.as_raw() as u32 == c.id() {
-                                let _ = c.wait();
-                                debug!("Exiting, main command has stopped");
-                                break 'outer;
-                            }
+                        _ => {
+                            panic!("Unexpected process status: {:?}", status);
                         }
-                        prune_connections(connections, pid);
+                    };
+                    if let Some(ref mut c) = cmd_child {
+                        if pid.as_raw() as u32 == c.id() {
+                            let status = c.wait().expect("Command status should not change");
+                            debug!("Exiting, main command has stopped");
+
+                            let exit = wait::WaitStatus::from_raw(pid, status.into_raw())
+                                .ok()
+                                .and_then(status_to_exit_code)
+                                .unwrap_or_else(|| {
+                                    error!("Unexpected child process exit status: {:?}", status);
+                                    ExitCode::FAILURE
+                                });
+                            return Ok(Some(exit));
+                        }
                     }
-                    wait::WaitStatus::StillAlive => {
-                        break;
-                    }
-                    _ => {
-                        panic!("Unexpected process status: {:?}", status);
-                    }
-                },
+                    prune_connections(connections, pid);
+                }
                 Err(Errno::ECHILD) => {
                     /* no children to wait for; can happen if no command is run */
                     break;
@@ -1923,7 +2025,6 @@ fn run_client_inner(
             }
         }
     }
-    Ok(cmd_child)
 }
 
 /** `waypipe-client` logic for the multiple connection case */
@@ -1935,7 +2036,7 @@ fn run_client_multi(
     anti_staircase: bool,
     cwd: &OwnedFd,
     origmask: signal::SigSet,
-    pollmask: signal::SigSet,
+    mut pollmask: signal::SigSet,
     signal_received: &AtomicBool,
 ) -> Result<ExitCode, String> {
     let mut conn_strings = Vec::new();
@@ -1954,7 +2055,7 @@ fn run_client_multi(
     )?;
 
     let mut connections = BTreeMap::new();
-    let cmd_child = run_client_inner(
+    let child_exit = run_client_inner(
         &channel_socket,
         command,
         &conn_args,
@@ -1968,14 +2069,13 @@ fn run_client_multi(
 
     debug!("Shutting down");
     let signal_exit = signal_received.load(Ordering::Relaxed);
-    if !signal_exit {
-        wait_for_connnections(connections);
-    }
-
-    let exit = if signal_exit {
-        ExitCode::FAILURE
-    } else if let Some(child) = cmd_child {
-        wait_for_child(child)?
+    let exit = if !signal_exit {
+        pollmask.remove(signal::SIGCHLD);
+        match wait_for_processes(connections, None, pollmask, signal_received) {
+            Ok(Some(_)) => unreachable!(),
+            Ok(None) => child_exit.unwrap_or(ExitCode::SUCCESS),
+            Err(()) => ExitCode::FAILURE,
+        }
     } else {
         ExitCode::FAILURE
     };

@@ -5272,7 +5272,7 @@ fn loop_inner<'a>(
         drop(timeline_refs);
         drop(dmabuf_refs);
 
-        if signal_received.load(Ordering::Acquire) {
+        if signal_received.load(Ordering::Relaxed) {
             error!("SIGINT or SIGTERM");
             break;
         }
@@ -5800,7 +5800,7 @@ fn loop_end_to_channel(
             assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
         }
 
-        if signal_received.load(Ordering::Acquire) {
+        if signal_received.load(Ordering::Relaxed) {
             error!("SIGINT or SIGTERM");
             break;
         }
@@ -5861,7 +5861,7 @@ fn loop_error_to_wayland(
             assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
         }
 
-        if signal_received.load(Ordering::Acquire) {
+        if signal_received.load(Ordering::Relaxed) {
             error!("SIGINT or SIGTERM");
             break;
         }
@@ -5953,6 +5953,7 @@ pub fn main_interface_loop(
     signal_received: &AtomicBool,
 ) -> Result<(), String> {
     debug!("Entered main loop");
+    assert!(!signal_received.load(Ordering::Relaxed));
 
     let (sender, receiver): (Sender<TaskResult>, Receiver<TaskResult>) = std::sync::mpsc::channel();
 
@@ -6086,6 +6087,13 @@ pub fn main_interface_loop(
          * ensure that, if built with panic=unwind, worker threads spawned in this scope
          * will still stop if the main thread panics before this.) */
         drop(shutdown);
+
+        if signal_received.load(Ordering::Relaxed) {
+            assert!(ret.is_ok());
+            /* SIGINT/SIGTERM should _also_ prevent Waypipe from flushing any exit messages
+             * to the channel, as this could block. */
+            return Ok(());
+        }
 
         let end_res = if let Err(err) = ret {
             error!("Sending error: {}", err);

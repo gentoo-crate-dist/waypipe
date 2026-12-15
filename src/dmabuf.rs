@@ -301,18 +301,22 @@ impl Drop for VulkanCopyHandle {
         let cmd_pool = self.pool.pool.lock().unwrap();
         unsafe {
             /* Verify that the command buffer execution has completed; if not, panic, as it's a program error */
-            if let Ok(counter) = self
+            match self
                 .vulk
                 .timeline_semaphore
                 .get_semaphore_counter_value(self.vulk.semaphore)
             {
-                assert!(
-                    counter >= self.completion_time_point,
-                    "copy handle deleted at {} >!= {}; dropped too early?",
-                    counter,
-                    self.completion_time_point
-                );
-            }
+                Ok(counter) => {
+                    assert!(
+                        counter >= self.completion_time_point,
+                        "copy handle deleted at {} >!= {}; dropped too early?",
+                        counter,
+                        self.completion_time_point
+                    );
+                }
+                // TODO: cleanly handle device loss
+                Err(e) => panic!("Failed to get semaphore counter value: {:?}", e),
+            };
             self.vulk.dev.free_command_buffers(*cmd_pool, &[self.cb]);
         }
     }
@@ -2061,7 +2065,10 @@ impl VulkanBuffer {
         let mut inner = self.inner.lock().unwrap();
         let dst = slice_from_raw_parts(inner.data as *const u8, self.buffer_len as usize);
         assert!(!inner.has_writer);
-        inner.reader_count += 1;
+        inner.reader_count = inner
+            .reader_count
+            .checked_add(1)
+            .expect("limited number of readers");
         unsafe {
             // SAFETY: todo
             VulkanBufferReadView {
@@ -2075,6 +2082,7 @@ impl VulkanBuffer {
         let mut inner = self.inner.lock().unwrap();
         let dst = slice_from_raw_parts_mut(inner.data as *mut u8, self.buffer_len as usize);
         assert!(inner.reader_count == 0);
+        assert!(!inner.has_writer);
         inner.has_writer = true;
         unsafe {
             // SAFETY: todo
@@ -2088,7 +2096,8 @@ impl VulkanBuffer {
 
 impl Drop for VulkanBufferReadView<'_> {
     fn drop(&mut self) {
-        self.buffer.inner.lock().unwrap().reader_count -= 1;
+        let reader_count = &mut self.buffer.inner.lock().unwrap().reader_count;
+        *reader_count = reader_count.checked_sub(1).unwrap();
     }
 }
 impl Drop for VulkanBufferWriteView<'_> {

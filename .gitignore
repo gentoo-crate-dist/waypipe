@@ -1,10 +1,5 @@
 /waypipe
 /build/
-/Doxyfile
-/html
-/latex
-/doc
-/waypipe-c/test/matrix
 /target
 /build-minimal/
 /wrap-ffmpeg/target

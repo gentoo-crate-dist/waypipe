@@ -98,35 +98,12 @@ option is provided.
 [i2]: https://git.sr.ht/~sircmpwn/scdoc
 [i3]: https://github.com/Supreeeme/xwayland-satellite
 
-### `waypipe-c`
-
-Originally, Waypipe was developed in C; it was later ported to use Rust. The
-C implementation, now producing an executable called `waypipe-c`, has been kept
-in the repository for use on older systems which do not have the Rust version's
-dependencies installed. `waypipe-c` also includes some features (like reconnection
-support) dropped in later versions. There are two ways to build it: with `meson`,
-```
-cd /path/to/waypipe/ && cd ..
-mkdir build-waypipe
-meson --buildtype debugoptimized waypipe build-waypipe -Dbuild_c=true -Dbuild_rs=false
-ninja -C build-waypipe install
-```
-or by running the `./minimal_build.sh` script. In addition to `meson`, `python`,
-`liblz4`, `libzstd`, `ssh`, `waypipe-c` requires:
-
-- ffmpeg (≥ 3.1, needs avcodec/avutil/swscale for lossy video encoding)
-- libva (for hardware video encoding and decoding)
-- libgbm (to support programs using OpenGL via DMABUFs)
-- libdrm (same as for libgbm)
-- sys/sdt.h (to provide static tracepoints for profiling)
-- libwayland-client (for security context support)
-
 ## License
 
-`waypipe` is licensed GPLv3-or-later; `waypipe-c` is MIT. In both cases, the
-compiled executable is derived from the Wayland protocol files in `./protocols`,
-which have their own (permissive) licenses. `waypipe`'s Rust dependency tree
-can be shown with `cargo tree`. See git history for a list of authors.
+`waypipe` is licensed GPLv3-or-later. The compiled executable is derived from
+the Wayland protocol files in `./protocols`, which have their own (permissive)
+licenses. `waypipe`'s Rust dependency tree can be shown with `cargo tree`. See
+git history for a list of authors.
 
 ## Reporting issues
 

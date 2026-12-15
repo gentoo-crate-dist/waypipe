@@ -1,7 +1,5 @@
 # Control what to build
 option('man-pages', type: 'feature', value: 'auto', description: 'Generate and install man pages')
-option('build_c', description: 'Build old version of waypipe (waypipe-c)', type: 'boolean', value: false)
-option('build_rs', description: 'Build current version of waypipe', type: 'boolean', value: true)
 option('tests', description: 'Compile Waypipe tests', type: 'boolean', value: true)
 
 # Options that apply to waypipe and waypipe-c

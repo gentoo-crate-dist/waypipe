@@ -3628,6 +3628,19 @@ impl VulkanTimelineSemaphore {
     /** Signal the timeline semaphore with the given timeline point. */
     pub fn signal_timeline_pt(self: &VulkanTimelineSemaphore, pt: u64) -> Result<(), String> {
         unsafe {
+            let old_pt = self
+                .vulk
+                .timeline_semaphore
+                .get_semaphore_counter_value(self.semaphore)
+                .map_err(|x| tag!("Failed to get timeline point: {:?}", x))?;
+            if pt <= old_pt {
+                error!(
+                    "Signaling timeline semaphore out of order: have {}, asked to signal {}",
+                    old_pt, pt
+                );
+                return Ok(());
+            }
+
             let signal_info = vk::SemaphoreSignalInfo::default()
                 .semaphore(self.semaphore)
                 .value(pt);

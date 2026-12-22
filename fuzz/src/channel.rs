@@ -25,6 +25,7 @@ use nix::sys::uio;
 use nix::{poll, unistd};
 use std::collections::VecDeque;
 use std::io::{IoSlice, IoSliceMut};
+use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -854,7 +855,7 @@ fuzz_target!(|data: &[u8]| {
             enc_pref: None,
             dec_pref: None,
         },
-        threads: 2, /* two threads, to expose some complexity */
+        threads: NonZeroU32::new(2).unwrap(), /* two threads, to expose some complexity */
         title_prefix: "prefix-".to_string(),
         no_gpu: !has_gpu,
         drm_node: drm_node.clone(),

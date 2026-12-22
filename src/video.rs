@@ -1895,9 +1895,9 @@ pub fn start_dmavid_decode_sw(
         let buf_y = vulkan_get_buffer(&state.target.vulk, size_y, true)?;
         let buf_u = vulkan_get_buffer(&state.target.vulk, size_u, true)?;
         let buf_v = vulkan_get_buffer(&state.target.vulk, size_v, true)?;
-        let view_y = buf_y.get_write_view();
-        let view_u = buf_u.get_write_view();
-        let view_v = buf_v.get_write_view();
+        let mut view_y = buf_y.get_write_view();
+        let mut view_u = buf_u.get_write_view();
+        let mut view_v = buf_v.get_write_view();
 
         {
             // TODO: avoid this copy by implementing AVCodecContext.get_buffer2
@@ -1906,9 +1906,9 @@ pub fn start_dmavid_decode_sw(
             let udata: &[u8] = &*slice_from_raw_parts((*frame).data[1], size_u);
             let vdata: &[u8] = &*slice_from_raw_parts((*frame).data[2], size_v);
 
-            view_y.data.copy_from_slice(ydata);
-            view_u.data.copy_from_slice(udata);
-            view_v.data.copy_from_slice(vdata);
+            view_y.get_mut().copy_from_slice(ydata);
+            view_u.get_mut().copy_from_slice(udata);
+            view_v.get_mut().copy_from_slice(vdata);
         }
 
         drop(view_y);
@@ -3201,12 +3201,15 @@ pub fn start_dmavid_encode_sw(
         (*frame).linesize[0] = stride_y.try_into().unwrap();
         (*frame).linesize[1] = stride_u.try_into().unwrap();
         (*frame).linesize[2] = stride_v.try_into().unwrap();
-        assert!(view_y.data.as_ptr() as usize % 64 == 0);
-        assert!(view_u.data.as_ptr() as usize % 64 == 0);
-        assert!(view_v.data.as_ptr() as usize % 64 == 0);
-        (*frame).data[0] = view_y.data.as_ptr() as *mut u8;
-        (*frame).data[1] = view_u.data.as_ptr() as *mut u8;
-        (*frame).data[2] = view_v.data.as_ptr() as *mut u8;
+        let data_y = view_y.get();
+        let data_u = view_u.get();
+        let data_v = view_v.get();
+        assert!(data_y.as_ptr() as usize % 64 == 0);
+        assert!(data_u.as_ptr() as usize % 64 == 0);
+        assert!(data_v.as_ptr() as usize % 64 == 0);
+        (*frame).data[0] = data_y.as_ptr() as *mut u8;
+        (*frame).data[1] = data_u.as_ptr() as *mut u8;
+        (*frame).data[2] = data_v.as_ptr() as *mut u8;
 
         /* Because the frame is not refcounted, this may copy the frame
          * contents, which can be somewhat inefficient. TODO: use

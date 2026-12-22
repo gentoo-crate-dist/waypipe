@@ -30,7 +30,14 @@ pub struct Mirror {
 pub struct MirrorRange<'a> {
     mirror: &'a Mirror,
     span: (usize, usize),
-    pub data: &'a mut [u8],
+    data: &'a mut [u8],
+}
+
+impl MirrorRange<'_> {
+    /** Returns the region exclusively owned by this range. */
+    pub fn get_mut(&mut self) -> &mut [u8] {
+        self.data
+    }
 }
 
 fn nonempty_range_overlap(a: &(usize, usize), b: &(usize, usize)) -> bool {

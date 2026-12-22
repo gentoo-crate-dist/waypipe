@@ -2021,13 +2021,13 @@ pub fn vulkan_get_cmd_pool(vulk: &Arc<VulkanDevice>) -> Result<Arc<VulkanCommand
 /** A & view of a [VulkanBuffer]'s mapped contents. */
 pub struct VulkanBufferReadView<'a> {
     buffer: &'a VulkanBuffer,
-    pub data: &'a [u8],
+    data: &'a [u8],
 }
 
 /** A &mut view of a [VulkanBuffer]'s mapped contents. */
 pub struct VulkanBufferWriteView<'a> {
     buffer: &'a VulkanBuffer,
-    pub data: &'a mut [u8],
+    data: &'a mut [u8],
 }
 
 impl VulkanBuffer {
@@ -2091,6 +2091,20 @@ impl VulkanBuffer {
                 data: &mut *dst,
             }
         }
+    }
+}
+
+impl VulkanBufferReadView<'_> {
+    /** Returns a shared reference to the buffer memory */
+    pub fn get(&self) -> &[u8] {
+        self.data
+    }
+}
+
+impl VulkanBufferWriteView<'_> {
+    /** Returns an exclusive reference to the buffer memory */
+    pub fn get_mut(&mut self) -> &mut [u8] {
+        self.data
     }
 }
 

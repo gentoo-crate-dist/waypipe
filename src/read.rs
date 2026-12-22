@@ -373,9 +373,8 @@ impl ReadBufferView {
             // self.data[..self.data_len] of the underlying ReadBufferChunk,
             // which is kept alive as long as self by self._base.
             // Data was initialized by ReadBuffer. u8 pointers are always aligned.
-            // Mutable access only provided through &mut self which conflicts with &self
-            let dst = std::ptr::slice_from_raw_parts_mut(self.data, self.data_len);
-            &mut *dst
+            let dst = std::ptr::slice_from_raw_parts(self.data, self.data_len);
+            &*dst
         }
     }
 

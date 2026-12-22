@@ -5,6 +5,7 @@
 mod dmabuf_stub {
     use crate::util::AddDmabufPlane;
     use log::debug;
+    use std::marker::PhantomData;
     use std::os::fd::{BorrowedFd, OwnedFd};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -27,10 +28,10 @@ mod dmabuf_stub {
     }
     pub struct VulkanBuffer(());
     pub struct VulkanBufferReadView<'a> {
-        pub data: &'a [u8],
+        _data: PhantomData<&'a [u8]>,
     }
     pub struct VulkanBufferWriteView<'a> {
-        pub data: &'a mut [u8],
+        _data: PhantomData<&'a [u8]>,
     }
 
     pub fn setup_vulkan_instance(
@@ -125,6 +126,16 @@ mod dmabuf_stub {
         can_store_and_sample: bool,
     ) -> Result<Arc<VulkanDmabuf>, String> {
         unreachable!();
+    }
+    impl VulkanBufferReadView<'_> {
+        pub fn get(&self) -> &[u8] {
+            unreachable!();
+        }
+    }
+    impl VulkanBufferWriteView<'_> {
+        pub fn get_mut(&mut self) -> &mut [u8] {
+            unreachable!();
+        }
     }
     impl VulkanBuffer {
         pub fn prepare_read(self: &VulkanBuffer) -> Result<(), &'static str> {

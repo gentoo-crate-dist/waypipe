@@ -444,6 +444,12 @@ enum ReadDmabufResult {
     Shm((Arc<AlignedArray>, usize, usize)),
 }
 
+/** Object usable to get a read only view of either DMABUF or shm data copy. */
+enum BufferReadView<'a> {
+    Vulkan(VulkanBufferReadView<'a>),
+    Shm((&'a AlignedArray, usize, usize)),
+}
+
 /** Task to compute the changed data for a DMABUF: final step to compute the diff */
 struct DiffDmabufTask2 {
     rid: Rid,
@@ -1095,13 +1101,13 @@ pub fn dmabuf_post_apply_task_operations(data: &mut ShadowFdDmabuf) -> Result<()
         /* Synchronize mirror, which has collected all updates so far,
          * with the DMABUF. */
         let len = buf.nominal_size(data.view_row_stride);
-        let src = data
+        let mut src = data
             .mirror
             .as_ref()
             .unwrap()
             .get_mut_range(0..len)
             .ok_or_else(|| tag!("Failed to get entire mirror, to apply changes to DMABUF"))?;
-        buf.copy_onto_dmabuf(data.view_row_stride, src.data)?;
+        buf.copy_onto_dmabuf(data.view_row_stride, src.get_mut())?;
     }
     Ok(())
 }
@@ -2910,7 +2916,7 @@ fn diff_inner(task: &DiffTask, dst: &mut [u8]) -> Result<(u32, u32), String> {
     let diff_len = if let Some((start, end)) = task.region {
         assert!(start % 64 == 0);
         assert!(end % 64 == 0);
-        let mirror = task
+        let mut mirror = task
             .target
             .mem_mirror
             .get_mut_range((start as usize)..(end as usize))
@@ -2920,7 +2926,7 @@ fn diff_inner(task: &DiffTask, dst: &mut [u8]) -> Result<(u32, u32), String> {
             dst,
             &task.target.mapping,
             &task.intervals[..],
-            mirror.data,
+            mirror.get_mut(),
             start,
         ) as u32
     } else {
@@ -2929,7 +2935,7 @@ fn diff_inner(task: &DiffTask, dst: &mut [u8]) -> Result<(u32, u32), String> {
 
     let mut ntrailing: u32 = 0;
     if task.trailing > 0 {
-        let trail_mirror = task
+        let mut trail_mirror = task
             .target
             .mem_mirror
             .get_mut_range((buflen - (task.trailing as usize))..buflen)
@@ -2938,7 +2944,7 @@ fn diff_inner(task: &DiffTask, dst: &mut [u8]) -> Result<(u32, u32), String> {
             &mut dst[(diff_len as usize)..],
             &task.target.mapping,
             task.trailing as usize,
-            trail_mirror.data,
+            trail_mirror.get_mut(),
         );
         if tail_changed {
             ntrailing = task.trailing;
@@ -3037,12 +3043,16 @@ fn run_diff_task(task: &DiffTask, cache: &mut ThreadCache) -> TaskResult {
  */
 fn diff_dmabuf_inner(task: &DiffDmabufTask2, dst: &mut [u8]) -> Result<(u32, u32), String> {
     let img_len = task.nominal_size;
-    let data = match task.read_buf {
+    let view = match task.read_buf {
         ReadDmabufResult::Vulkan(ref buf) => {
             buf.prepare_read()?;
-            buf.get_read_view().data
+            BufferReadView::Vulkan(buf.get_read_view())
         }
-        ReadDmabufResult::Shm((ref v, start, end)) => &v.get()[start..end],
+        ReadDmabufResult::Shm((ref v, start, end)) => BufferReadView::Shm((v, start, end)),
+    };
+    let data = match view {
+        BufferReadView::Vulkan(ref d) => d.get(),
+        BufferReadView::Shm((v, start, end)) => &v.get()[start..end],
     };
 
     let mut dst_view = dst;
@@ -3051,7 +3061,7 @@ fn diff_dmabuf_inner(task: &DiffDmabufTask2, dst: &mut [u8]) -> Result<(u32, u32
         assert!(region_end % 64 == 0);
 
         /* Compute the diff */
-        let mirror = task
+        let mut mirror = task
             .mirror
             .get_mut_range((region_start as usize)..(region_end as usize))
             .ok_or("Failed to acquire mirror for diff")?;
@@ -3061,7 +3071,7 @@ fn diff_dmabuf_inner(task: &DiffDmabufTask2, dst: &mut [u8]) -> Result<(u32, u32
         for intv in task.intervals.iter() {
             let intv_len = (intv.1 - intv.0) as usize;
 
-            let mirr_range = &mut mirror.data
+            let mirr_range = &mut mirror.get_mut()
                 [((intv.0 - region_start) as usize)..((intv.1 - region_start) as usize)];
 
             let mut diff_segment_len = construct_diff_segment_two(
@@ -3092,14 +3102,14 @@ fn diff_dmabuf_inner(task: &DiffDmabufTask2, dst: &mut [u8]) -> Result<(u32, u32
 
     let mut ntrailing: u32 = 0;
     if task.trailing > 0 {
-        let trail_mirror = task
+        let mut trail_mirror = task
             .mirror
             .get_mut_range((img_len - (task.trailing as usize))..img_len)
             .ok_or("Failed to acquire trailing mirror")?;
         let tail_segment: &[u8] = &data[data.len() - task.trailing as usize..];
-        assert!(tail_segment.len() == trail_mirror.data.len());
-        if tail_segment != trail_mirror.data {
-            trail_mirror.data.copy_from_slice(tail_segment);
+        assert!(tail_segment.len() == trail_mirror.get_mut().len());
+        if tail_segment != trail_mirror.get_mut() {
+            trail_mirror.get_mut().copy_from_slice(tail_segment);
             dst_view[..task.trailing as usize].copy_from_slice(tail_segment);
             ntrailing = task.trailing;
         }
@@ -3324,21 +3334,25 @@ fn run_fill_dmabuf_task(
 
 /** Run a [FillDmabufTask2] */
 fn run_dmabuf_fill_task_2(task: FillDmabufTask2, cache: &mut ThreadCache) -> TaskResult {
-    let data = match task.read_buf {
+    let view = match task.read_buf {
         ReadDmabufResult::Vulkan(ref buf) => {
             buf.prepare_read()?;
-            buf.get_read_view().data
+            BufferReadView::Vulkan(buf.get_read_view())
         }
-        ReadDmabufResult::Shm((ref v, start, end)) => &v.get()[start..end],
+        ReadDmabufResult::Shm((ref v, start, end)) => BufferReadView::Shm((v, start, end)),
+    };
+    let data = match view {
+        BufferReadView::Vulkan(ref d) => d.get(),
+        BufferReadView::Shm((v, start, end)) => &v.get()[start..end],
     };
 
     // TODO: parallelizable sub tasks, after 'prepare_read' is done: compress staging buffer (critical path),
     // and copy to mirror (not so critical, but must complete before next fill/diff op in region)
     if let Some(mir) = &task.mirror {
-        let range = mir
+        let mut range = mir
             .get_mut_range(task.region_start as usize..task.region_end as usize)
             .ok_or("failed to acquire mirror range")?;
-        range.data.copy_from_slice(data);
+        range.get_mut().copy_from_slice(data);
     }
 
     let mut msg: Vec<u8> = comp_into_vec(task.compression, &mut cache.comp, data, 16, 4)?;
@@ -3474,12 +3488,12 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
                     decomp_len as usize,
                     true,
                 )?);
-                let write_view = write_buf.get_write_view();
+                let mut write_view = write_buf.get_write_view();
                 decomp_into_slice(
                     task.compression,
                     &mut cache.comp,
                     &msg[16..len],
-                    write_view.data,
+                    write_view.get_mut(),
                 )?;
                 drop(write_view);
                 write_buf.complete_write()?;
@@ -3487,7 +3501,7 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
                 /* Compute region from diff */
                 let reread_view = write_buf.get_read_view();
                 let (region_start, region_end) =
-                    compute_diff_span(reread_view.data, ntrailing as usize, task.file_size)?;
+                    compute_diff_span(reread_view.get(), ntrailing as usize, task.file_size)?;
 
                 if region_end > target.dst.nominal_size(target.view_row_stride) {
                     return Err(tag!(
@@ -3513,9 +3527,9 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
                 let mut pos: usize = 0;
                 while pos + 8 <= (diff_size as usize) {
                     let span_start =
-                        u32::from_le_bytes(reread_view.data[pos..pos + 4].try_into().unwrap());
+                        u32::from_le_bytes(reread_view.get()[pos..pos + 4].try_into().unwrap());
                     let span_end =
-                        u32::from_le_bytes(reread_view.data[pos + 4..pos + 8].try_into().unwrap());
+                        u32::from_le_bytes(reread_view.get()[pos + 4..pos + 8].try_into().unwrap());
                     if (4 * span_start) % bpp != 0 || (4 * span_end) % bpp != 0 {
                         misaligned = true;
                     }
@@ -3551,7 +3565,7 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
 
                     let apply_task = if let Some(mir) = &target.mirror.as_ref() {
                         // TODO: avoid a copy by passing the Arc<VulkanBuffer> as data
-                        let data = Vec::from(reread_view.data);
+                        let data = Vec::from(reread_view.get());
                         Some(ApplyTask {
                             sequence: task.sequence.unwrap(),
                             data,
@@ -3692,12 +3706,12 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
                 {
                     /* Fast path: decompress into write-buf, copy immediately to image, and copy to mirror afterwards */
                     let write_buf = Arc::new(vulkan_get_buffer(&target.dst.vulk, reg_len, true)?);
-                    let write_view = write_buf.get_write_view();
+                    let mut write_view = write_buf.get_write_view();
                     decomp_into_slice(
                         task.compression,
                         &mut cache.comp,
                         &msg[16..len],
-                        write_view.data,
+                        write_view.get_mut(),
                     )?;
                     drop(write_view);
                     write_buf.complete_write()?;
@@ -3719,7 +3733,7 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
                         // TODO: is repeating the decompression worth it to get a better memory
                         // type for the critical path / not need to read back here?
                         let reread_view = write_buf.get_read_view();
-                        let data = Vec::from(reread_view.data);
+                        let data = Vec::from(reread_view.get());
                         // let v = mir
                         //     .get_mut_range(region_start..region_end)
                         //     .ok_or_else(|| tag!("Failed to get mirror segment"))?;
@@ -3841,7 +3855,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
     match task.target {
         ApplyTaskTarget::MirrorOnly(ref d) => {
             if task.is_diff_type {
-                let v = d
+                let mut v = d
                     .mirror
                     .get_mut_range(task.region_start..task.region_end)
                     .ok_or_else(|| {
@@ -3852,9 +3866,9 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                             d.mirror.len(),
                         )
                     })?;
-                apply_diff_one(&task.data, task.ntrailing, task.region_start, v.data)?;
+                apply_diff_one(&task.data, task.ntrailing, task.region_start, v.get_mut())?;
             } else {
-                let v = d
+                let mut v = d
                     .mirror
                     .get_mut_range(task.region_start..task.region_end)
                     .ok_or_else(|| {
@@ -3865,7 +3879,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                             d.mirror.len(),
                         )
                     })?;
-                v.data.copy_from_slice(&task.data);
+                v.get_mut().copy_from_slice(&task.data);
             }
 
             if d.notify_on_completion {
@@ -3882,7 +3896,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
             );
             let copy_handle = if task.is_diff_type {
                 let mirror = d.target.mirror.as_ref().unwrap();
-                let v = mirror
+                let mut v = mirror
                     .get_mut_range(task.region_start..task.region_end)
                     .ok_or_else(|| {
                         tag!(
@@ -3897,15 +3911,15 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                     &task.data,
                     task.ntrailing,
                     d.orig_start,
-                    &mut v.data
+                    &mut v.get_mut()
                         [(d.orig_start - task.region_start)..(d.orig_end - task.region_start)],
                 )?;
 
                 // TODO: instead of copying entire region, perform a properly pixel aligned diff
                 let write_len = task.region_end - task.region_start;
                 let write_buf = Arc::new(vulkan_get_buffer(&d.target.dst.vulk, write_len, false)?);
-                let write_view = write_buf.get_write_view();
-                write_view.data.copy_from_slice(v.data);
+                let mut write_view = write_buf.get_write_view();
+                write_view.get_mut().copy_from_slice(v.get_mut());
                 drop(write_view);
                 write_buf.complete_write()?;
 
@@ -3922,7 +3936,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                 copy_handle
             } else {
                 let mirror = d.target.mirror.as_ref().unwrap();
-                let v = mirror
+                let mut v = mirror
                     .get_mut_range(task.region_start..task.region_end)
                     .ok_or_else(|| {
                         tag!(
@@ -3937,16 +3951,17 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
 
                 let write_len = task.region_end - task.region_start;
                 let write_buf = Arc::new(vulkan_get_buffer(&d.target.dst.vulk, write_len, false)?);
-                let write_view = write_buf.get_write_view();
+                let mut write_view = write_buf.get_write_view();
 
-                write_view.data[0..d.orig_start - task.region_start]
-                    .copy_from_slice(&v.data[0..d.orig_start - task.region_start]);
-                write_view.data[d.orig_start - task.region_start..(d.orig_end - task.region_start)]
+                write_view.get_mut()[0..d.orig_start - task.region_start]
+                    .copy_from_slice(&v.get_mut()[0..d.orig_start - task.region_start]);
+                write_view.get_mut()
+                    [d.orig_start - task.region_start..(d.orig_end - task.region_start)]
                     .copy_from_slice(&task.data);
-                write_view.data
+                write_view.get_mut()
                     [(d.orig_end - task.region_start)..(task.region_end - task.region_start)]
                     .copy_from_slice(
-                        &v.data[(d.orig_end - task.region_start)
+                        &v.get_mut()[(d.orig_end - task.region_start)
                             ..(task.region_end - task.region_start)],
                     );
 
@@ -3964,7 +3979,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                 )?;
 
                 /* Update mirror */
-                v.data[d.orig_start - task.region_start..(d.orig_end - task.region_start)]
+                v.get_mut()[d.orig_start - task.region_start..(d.orig_end - task.region_start)]
                     .copy_from_slice(&task.data);
 
                 copy_handle
@@ -3986,7 +4001,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                     d.target.mapping.get_u8().len()
                 );
                 /* Ask just for required range; if scheduling was done right, this should succeed */
-                let m = d
+                let mut m = d
                     .target
                     .mem_mirror
                     .get_mut_range(task.region_start..task.region_end)
@@ -4003,7 +4018,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                     // todo: specify interval start/end
                     &d.target.mapping,
                     task.region_start,
-                    m.data,
+                    m.get_mut(),
                 )?;
             } else {
                 debug!(
@@ -4016,7 +4031,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                 );
                 copy_onto_mapping(&task.data, &d.target.mapping, task.region_start);
                 if !d.skip_mirror {
-                    let m = d
+                    let mut m = d
                         .target
                         .mem_mirror
                         .get_mut_range(task.region_start..task.region_end)
@@ -4027,7 +4042,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                                 task.region_end
                             )
                         })?;
-                    m.data.copy_from_slice(&task.data);
+                    m.get_mut().copy_from_slice(&task.data);
                 }
             }
 

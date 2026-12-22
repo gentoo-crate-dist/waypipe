@@ -3,13 +3,18 @@
 use crate::platform::*;
 use crate::wayland_gen::WlShmFormat;
 use core::num::NonZeroU32;
+use log::debug;
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags};
+use nix::sys::signal;
 use nix::{fcntl, libc, unistd};
 use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::fs::ReadDir;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /** Like `format!`, but prepends file and line number.
  *
@@ -727,11 +732,37 @@ pub fn set_blocking(fd: &OwnedFd) -> Result<(), String> {
     Ok(())
 }
 
-/** Given blocking `fd`, read exactly enough to fill `data`, or return error.
- * This blocks until completion or error. Returns Err(None) on EOF. */
-pub fn read_exact(fd: &OwnedFd, data: &mut [u8]) -> Result<(), Option<nix::Error>> {
+/** Given nonblocking `fd`, read exactly enough to fill `data`, or return error.
+ * This blocks until completion or error. Returns Err(None) on EOF, or Err(EINTR)
+ * if interrupted by a signal that sets `signal_received`. */
+pub fn read_exact_or_signal(
+    fd: &OwnedFd,
+    data: &mut [u8],
+    pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
+) -> Result<(), Option<nix::Error>> {
     let mut offset = 0;
     while offset < data.len() {
+        let mut pfds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
+        let res = nix::poll::ppoll(&mut pfds, None, Some(pollmask));
+        if signal_received.load(Ordering::Relaxed) {
+            debug!("Received SIGINT or SIGTERM");
+            return Err(Some(Errno::EINTR));
+        }
+
+        if let Err(errno) = res {
+            assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
+            continue;
+        }
+
+        let rev = pfds[0].revents().unwrap();
+        if rev.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
+            return Err(Some(Errno::EIO));
+        }
+        if !rev.contains(PollFlags::POLLIN) {
+            continue;
+        }
+
         match unistd::read(fd, &mut data[offset..]) {
             Ok(s) => {
                 if s == 0 {
@@ -739,11 +770,10 @@ pub fn read_exact(fd: &OwnedFd, data: &mut [u8]) -> Result<(), Option<nix::Error
                 }
                 offset += s;
             }
-            Err(nix::errno::Errno::EINTR) => {
+            Err(Errno::EINTR) | Err(Errno::EAGAIN) => {
                 continue;
             }
             Err(code) => {
-                /* Note: since `fd` should not have O_NONBLOCK, EAGAIN is unexpected */
                 return Err(Some(code));
             }
         }

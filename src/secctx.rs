@@ -9,59 +9,9 @@ use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags};
 use nix::sys::signal;
 use nix::sys::socket;
-use nix::unistd;
 use std::io::{Cursor, IoSlice, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/** Given nonblocking `fd`, read exactly enough to fill `data`, or return error.
- * This blocks until completion or error. Returns Err(None) on EOF, or Err(EINTR)
- * if interrupted by a signal that sets `signal_received`. */
-fn read_exact_or_signal(
-    fd: &OwnedFd,
-    data: &mut [u8],
-    pollmask: signal::SigSet,
-    signal_received: &AtomicBool,
-) -> Result<(), Option<nix::Error>> {
-    let mut offset = 0;
-    while offset < data.len() {
-        let mut pfds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
-        let res = nix::poll::ppoll(&mut pfds, None, Some(pollmask));
-        if signal_received.load(Ordering::Relaxed) {
-            debug!("Received SIGINT or SIGTERM");
-            return Err(Some(Errno::EINTR));
-        }
-
-        if let Err(errno) = res {
-            assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
-            continue;
-        }
-
-        let rev = pfds[0].revents().unwrap();
-        if rev.contains(PollFlags::POLLERR) {
-            return Err(Some(Errno::EIO));
-        }
-        if !rev.contains(PollFlags::POLLIN) {
-            continue;
-        }
-
-        match unistd::read(fd, &mut data[offset..]) {
-            Ok(s) => {
-                if s == 0 {
-                    return Err(None);
-                }
-                offset += s;
-            }
-            Err(Errno::EINTR) | Err(Errno::EAGAIN) => {
-                continue;
-            }
-            Err(code) => {
-                return Err(Some(code));
-            }
-        }
-    }
-    Ok(())
-}
 
 /** Given nonblocking `fd`, send the requested (short) message or return error.
  *

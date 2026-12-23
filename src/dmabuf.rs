@@ -2195,10 +2195,27 @@ pub fn vulkan_import_dmabuf(
         });
     }
 
-    let main_fd = planes
+    if format_info.planes > 1 {
+        /* Unclear how to handle hypothetical multi-planar formats with metadata memory planes */
+        assert!(planes.len() == format_info.planes);
+    }
+
+    // TODO: handle non-disjoint YUV
+    let nbindplanes = format_info.planes;
+
+    let idxs: Vec<u32> = planes.iter().map(|x| x.plane_idx).collect();
+    let mut fds: Vec<(usize, OwnedFd)> = planes
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| (i, x.fd))
+        .collect();
+    fds.sort_unstable_by_key(|ix| idxs[ix.0]);
+    fds.truncate(nbindplanes);
+
+    let main_fd = fds
         .first()
         .unwrap()
-        .fd
+        .1
         .try_clone()
         .map_err(|x| tag!("Failed to clone dmabuf fd: {}", x))?;
 
@@ -2259,22 +2276,14 @@ pub fn vulkan_import_dmabuf(
             )
         })?;
 
-        if format_info.planes > 1 {
-            /* Unclear how to handle hypothetical multi-planar formats with metadata memory planes */
-            assert!(planes.len() == format_info.planes);
-        }
-
-        // TODO: handle non-disjoint YUV
-        let nbindplanes = format_info.planes;
-
-        let fds: Vec<OwnedFd> = planes.into_iter().map(|x| x.fd).take(nbindplanes).collect();
-
         let mut bind_planes: Vec<vk::BindImagePlaneMemoryInfo> = (0..nbindplanes)
             .map(|i| vk::BindImagePlaneMemoryInfo::default().plane_aspect(memory_plane(i)))
             .collect();
 
         let mut bind_infos: Vec<vk::BindImageMemoryInfo<'_>> = Vec::new();
-        for ((plane, fd), bind_plane) in fds.into_iter().enumerate().zip(bind_planes.iter_mut()) {
+        for ((plane, (_, fd)), bind_plane) in
+            fds.into_iter().enumerate().zip(bind_planes.iter_mut())
+        {
             let mut mem_props = vk::MemoryFdPropertiesKHR::default();
             if let Err(x) = vulk.ext_mem_fd.get_memory_fd_properties(
                 vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,

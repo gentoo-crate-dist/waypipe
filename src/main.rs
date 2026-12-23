@@ -426,8 +426,8 @@ fn build_connection_command<'a>(
 }
 
 /** Send connection header and run the main proxy loop for a new
- * `waypipe server` connection. `link_fd` is expected to be a _blocking_
- * socket.
+ * `waypipe server` connection. `link_fd` and `wayland_fd` are expected to be
+ * _nonblocking_ sockets.
  */
 fn handle_server_conn(
     link_fd: OwnedFd,
@@ -436,6 +436,9 @@ fn handle_server_conn(
     wire_version_override: Option<u32>,
     signal_info: SignalInfo,
 ) -> Result<(), String> {
+    set_nonblock(&link_fd)?;
+    set_nonblock(&wayland_fd)?;
+
     /* Note: the last 12 bytes of the header will stay at zero. They would
      * only need be set to a unique (random) value if reconnection support were
      * implemented. */
@@ -475,12 +478,10 @@ fn handle_server_conn(
     debug!("header: {:0x}", lead);
     header[..4].copy_from_slice(&u32::to_le_bytes(lead));
 
-    write_exact(&link_fd, &header).map_err(|x| tag!("Failed to write connection header: {}", x))?;
+    write_exact_or_signal(&link_fd, &header, signal_info.poll, signal_info.received)
+        .map_err(|x| tag!("Failed to write connection header: {}", x))?;
 
     debug!("have written initial bytes");
-
-    set_nonblock(&link_fd)?;
-    set_nonblock(&wayland_fd)?;
 
     ignore_sigpipe()?;
     mainloop::main_interface_loop(
@@ -495,20 +496,23 @@ fn handle_server_conn(
     Ok(())
 }
 
+/** Connect to socket, ignoring errors that just indicate the socket is not ready to write to yet. */
+fn connect_nonblocking(socket: &OwnedFd, addr: &socket::UnixAddr) -> Result<(), Errno> {
+    match socket::connect(socket.as_raw_fd(), addr) {
+        Err(Errno::EAGAIN) | Err(Errno::EINPROGRESS) => Ok(()),
+        Err(e) => Err(e),
+        Ok(()) => Ok(()),
+    }
+}
+
 /** Connect to a socket (and possibly unlink its path); the socket fd returned is
- * cloexec. the socket file status flags may or may not include O_NONBLOCK and
- * should be set by the caller. */
+ * cloexec and nonblocking. */
 fn socket_connect(
     spec: &SocketSpec,
     cwd: &OwnedFd,
-    nonblocking: bool,
     unlink_after: bool, /* Unlink after connecting? */
 ) -> Result<OwnedFd, String> {
-    let socket_flags = if nonblocking {
-        socket::SockFlag::SOCK_CLOEXEC | socket::SockFlag::SOCK_NONBLOCK
-    } else {
-        socket::SockFlag::SOCK_CLOEXEC
-    };
+    let socket_flags = socket::SockFlag::SOCK_CLOEXEC | socket::SockFlag::SOCK_NONBLOCK;
     let socket = match spec {
         SocketSpec::Unix(path) => {
             let socket = socket::socket(
@@ -529,7 +533,7 @@ fn socket_connect(
                 nix::unistd::chdir(folder).map_err(|x| tag!("Failed to visit folder: {}", x))?;
                 // eventually: is a 'connectat' equivalent available?
                 // can use /proc/self/fd to workaround socket path length issues
-                let x = socket::connect(socket.as_raw_fd(), &addr);
+                let x = connect_nonblocking(&socket, &addr);
                 if x.is_ok() && unlink_after {
                     // race condition possible if socket is moved or replaced, but
                     // unlinking should have no ill effect in such scenarios
@@ -540,7 +544,7 @@ fn socket_connect(
                     .map_err(|x| tag!("Failed to return to original path: {}", x))?;
                 x
             } else {
-                let x = socket::connect(socket.as_raw_fd(), &addr);
+                let x = connect_nonblocking(&socket, &addr);
                 if x.is_ok() && unlink_after {
                     nix::unistd::unlink(file)
                         .map_err(|x| tag!("Failed to unlink socket: {}", x))?;
@@ -556,7 +560,7 @@ fn socket_connect(
             let socket = socket::socket(
                 socket::AddressFamily::Vsock,
                 socket::SockType::Stream,
-                socket::SockFlag::SOCK_CLOEXEC,
+                socket_flags,
                 None,
             )
             .map_err(|x| tag!("Failed to create socket: {}", x))?;
@@ -582,11 +586,12 @@ fn socket_connect(
                     &addr as *const libc::sockaddr_vm as *const libc::sockaddr,
                     std::mem::size_of::<libc::sockaddr_vm>() as _,
                 );
-                if r != 0 {
+                let errno = Errno::last();
+                if r != 0 && (errno != Errno::EAGAIN && errno != Errno::EINPROGRESS) {
                     return Err(tag!(
                         "Failed to connnect to socket at {}: {}",
                         v.to_string(),
-                        Errno::last()
+                        errno
                     ));
                 }
                 socket
@@ -595,7 +600,6 @@ fn socket_connect(
         #[cfg(not(target_os = "linux"))]
         SocketSpec::VSock(_) => unreachable!(),
     };
-    set_nonblock(&socket)?;
     Ok(socket)
 }
 
@@ -706,7 +710,7 @@ fn socket_create_and_bind(
 
 /** Connect to the Wayland display socket at the given `path`. */
 fn connect_to_display_at(cwd: &OwnedFd, path: &Path) -> Result<OwnedFd, String> {
-    socket_connect(&SocketSpec::Unix(path.into()), cwd, true, false)
+    socket_connect(&SocketSpec::Unix(path.into()), cwd, false)
 }
 
 /** Connect to the Wayland display socket indicated by `WAYLAND_DISPLAY` and
@@ -798,7 +802,7 @@ fn setup_siginterm_handler() -> Result<SignalInfo, String> {
 
     let sigaction = signal::SigAction::new(
         signal::SigHandler::Handler(sigint_handler),
-        signal::SaFlags::SA_NOCLDSTOP,
+        signal::SaFlags::empty(),
         signal::SigSet::empty(),
     );
     unsafe {
@@ -842,8 +846,8 @@ fn setup_sigchld_handler() -> Result<(), String> {
 }
 
 /** Check connection header and run the main proxy loop for a new
- * `waypipe client` connection. `link_fd` is expected to be a
- * _blocking_ socket. */
+ * `waypipe client` connection. `link_fd` and `wayland_fd` are expected to be
+ * _nonblocking_ sockets. */
 fn handle_client_conn(
     link_fd: OwnedFd,
     wayland_fd: OwnedFd,
@@ -934,7 +938,7 @@ fn handle_client_conn(
  * setup costs.).
  *
  * Note: the connection file descriptor `connection_fd` is expected to
- * not be cloexec, and not have the O_NONBLOCK file status flag.
+ * not be cloexec, and to have the O_NONBLOCK file status flag.
  */
 fn spawn_connection_handler(
     self_path: &OsStr,
@@ -1002,7 +1006,7 @@ fn run_server_oneshot(
         .map_err(|x| tag!("Failed to run program {:?}: {}", command[0], x))?;
     drop(sock2);
 
-    let link_fd = socket_connect(socket_path, cwd, false, unlink_at_end)?;
+    let link_fd = socket_connect(socket_path, cwd, unlink_at_end)?;
 
     let mut signal_info = setup_siginterm_handler()?;
     handle_server_conn(link_fd, sock1, options, None, signal_info)?;
@@ -1614,7 +1618,7 @@ fn run_server_inner(
                         // SAFETY: freshly created file descriptor, exclusively captured here
                         OwnedFd::from_raw_fd(conn_fd)
                     };
-                    set_blocking(&wrapped_fd)?;
+                    set_nonblock(&wrapped_fd)?;
 
                     let child = spawn_connection_handler(&self_path, conn_args, wrapped_fd, None)?;
                     let cid = child.id();
@@ -1650,6 +1654,8 @@ fn run_server_multi(
     let mut conn_strings = Vec::new();
     let conn_args = build_connection_command(&mut conn_strings, socket_path, options, false, false);
 
+    let mut signal_info = setup_siginterm_handler()?;
+
     let (display_socket, sock_cleanup) = unix_socket_create_and_bind(
         &PathBuf::from(display),
         cwd,
@@ -1664,7 +1670,6 @@ fn run_server_multi(
     }
 
     let mut xwls_child = None;
-    let mut signal_info = setup_siginterm_handler()?;
     let res = run_server_inner(
         &display_socket,
         argv0,
@@ -1742,7 +1747,7 @@ fn run_client_oneshot(
     wayland_fd: OwnedFd,
     socket_path: &SocketSpec,
     cwd: &OwnedFd,
-    signal_info: SignalInfo,
+    mut signal_info: SignalInfo,
 ) -> Result<ExitCode, String> {
     let (channel_socket, sock_cleanup) =
         socket_create_and_bind(socket_path, cwd, socket::SockFlag::SOCK_CLOEXEC)?;
@@ -1775,7 +1780,6 @@ fn run_client_oneshot(
             return Ok(ExitCode::FAILURE);
         }
     }
-    let mut signal_info = setup_siginterm_handler()?;
     setup_sigchld_handler()?;
     signal_info.poll.remove(signal::SIGCHLD);
 
@@ -1863,7 +1867,7 @@ fn run_client_oneshot(
         }
     };
     set_cloexec(&link_fd, true)?;
-    set_blocking(&link_fd)?;
+    set_nonblock(&link_fd)?;
 
     /* Now that ssh has connected to the socket, it can safely be removed
      * from the file system */
@@ -2030,7 +2034,7 @@ fn run_client_inner(
                     OwnedFd::from_raw_fd(conn_fd)
                 };
 
-                set_blocking(&wrapped_fd)?;
+                set_nonblock(&wrapped_fd)?;
                 let child = spawn_connection_handler(
                     &self_path,
                     conn_args,
@@ -2115,8 +2119,8 @@ fn run_client(
     wayland_socket: Option<OwnedFd>,
     secctx: Option<&str>,
 ) -> Result<ExitCode, String> {
+    let signal_info = setup_siginterm_handler()?;
     if let Some(app_id) = secctx {
-        let signal_info = setup_siginterm_handler()?;
         let (wayland_disp, sock_cleanup, close_fd) = setup_secctx(
             cwd,
             app_id,
@@ -2150,12 +2154,10 @@ fn run_client(
         } else {
             connect_to_wayland_display(cwd)?
         };
-        let signal_info = setup_siginterm_handler()?;
         run_client_oneshot(command, opts, wayland_fd, socket_path, cwd, signal_info)
     } else {
         let wayland_disp = std::env::var_os("WAYLAND_DISPLAY").ok_or_else(|| tag!("The environment variable WAYLAND_DISPLAY is not set, cannot connect to Wayland server."))?;
 
-        let signal_info = setup_siginterm_handler()?;
         run_client_multi(
             command,
             opts,
@@ -2732,6 +2734,7 @@ fn main() -> Result<ExitCode, String> {
         /* Ensure spawned processes cannot inherit the socket. (All spawned processes have
          * the environment variable WAYLAND_SOCKET cleared, so cannot detect it.) */
         set_cloexec(&fd, true)?;
+        set_nonblock(&fd)?;
         Some(fd)
     } else {
         None
@@ -2991,12 +2994,12 @@ fn main() -> Result<ExitCode, String> {
                 /* For test use: provide the upstream Waypipe connection through WAYLAND_SOCKET.
                  * (To reduce the risk of unexpected connections, the downstream Wayland connection
                  * used WAYPIPE_CONNECTION_FD.) */
+                set_nonblock(&s)?;
                 s
             } else {
                 socket_connect(
                     &server_socket.ok_or_else(|| tag!("Socket path not provided"))?,
                     &cwd,
-                    false,
                     false,
                 )?
             };

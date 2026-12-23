@@ -37,12 +37,14 @@ fn sendmsg_or_signal(
         }
 
         if let Err(errno) = res {
-            assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
-            continue;
+            if errno == Errno::EINTR || errno == Errno::EAGAIN {
+                continue;
+            }
+            return Err(errno);
         }
 
         let rev = pfds[0].revents().unwrap();
-        if rev.contains(PollFlags::POLLERR) {
+        if rev.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
             return Err(Errno::EIO);
         }
         if rev.contains(PollFlags::POLLHUP) {

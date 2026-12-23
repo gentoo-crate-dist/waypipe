@@ -725,13 +725,6 @@ pub fn set_nonblock(fd: &OwnedFd) -> Result<(), String> {
     Ok(())
 }
 
-/** Unset the O_NONBLOCK flag for the file description, clearing all other flags. */
-pub fn set_blocking(fd: &OwnedFd) -> Result<(), String> {
-    fcntl::fcntl(fd, fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::empty()))
-        .map_err(|x| tag!("Failed to set blocking: {:?}", x))?;
-    Ok(())
-}
-
 /** Given nonblocking `fd`, read exactly enough to fill `data`, or return error.
  * This blocks until completion or error. Returns Err(None) on EOF, or Err(EINTR)
  * if interrupted by a signal that sets `signal_received`. */
@@ -751,8 +744,10 @@ pub fn read_exact_or_signal(
         }
 
         if let Err(errno) = res {
-            assert!(errno == Errno::EINTR || errno == Errno::EAGAIN);
-            continue;
+            if errno == Errno::EINTR || errno == Errno::EAGAIN {
+                continue;
+            }
+            return Err(Some(errno));
         }
 
         let rev = pfds[0].revents().unwrap();
@@ -760,6 +755,9 @@ pub fn read_exact_or_signal(
             return Err(Some(Errno::EIO));
         }
         if !rev.contains(PollFlags::POLLIN) {
+            if rev.contains(PollFlags::POLLHUP) {
+                return Err(Some(Errno::EPIPE));
+            }
             continue;
         }
 
@@ -775,6 +773,58 @@ pub fn read_exact_or_signal(
             }
             Err(code) => {
                 return Err(Some(code));
+            }
+        }
+    }
+    Ok(())
+}
+
+/** Given nonblocking `fd`, write `data`, or return error if not everything was written.
+ * This blocks until completion or interruption by a signal. */
+pub fn write_exact_or_signal(
+    fd: &OwnedFd,
+    data: &[u8],
+    pollmask: signal::SigSet,
+    signal_received: &AtomicBool,
+) -> Result<(), nix::Error> {
+    let mut offset = 0;
+
+    while offset < data.len() {
+        let mut pfds = [PollFd::new(fd.as_fd(), PollFlags::POLLOUT)];
+        let res = nix::poll::ppoll(&mut pfds, None, Some(pollmask));
+        if signal_received.load(Ordering::Relaxed) {
+            debug!("Received SIGINT or SIGTERM");
+            return Err(Errno::EINTR);
+        }
+
+        if let Err(errno) = res {
+            if errno == Errno::EINTR || errno == Errno::EAGAIN {
+                continue;
+            }
+            return Err(errno);
+        }
+
+        let rev = pfds[0].revents().unwrap();
+        if rev.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
+            return Err(Errno::EIO);
+        }
+        if rev.contains(PollFlags::POLLHUP) {
+            return Err(Errno::EPIPE);
+        }
+
+        if !rev.contains(PollFlags::POLLOUT) {
+            continue;
+        }
+
+        match unistd::write(fd, &data[offset..]) {
+            Ok(s) => {
+                offset += s;
+            }
+            Err(Errno::EINTR) | Err(Errno::EAGAIN) => {
+                continue;
+            }
+            Err(code) => {
+                return Err(code);
             }
         }
     }

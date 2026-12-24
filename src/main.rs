@@ -1749,8 +1749,11 @@ fn run_client_oneshot(
     cwd: &OwnedFd,
     mut signal_info: SignalInfo,
 ) -> Result<ExitCode, String> {
-    let (channel_socket, sock_cleanup) =
-        socket_create_and_bind(socket_path, cwd, socket::SockFlag::SOCK_CLOEXEC)?;
+    let (channel_socket, sock_cleanup) = socket_create_and_bind(
+        socket_path,
+        cwd,
+        socket::SockFlag::SOCK_NONBLOCK | socket::SockFlag::SOCK_CLOEXEC,
+    )?;
 
     socket::listen(&channel_socket, socket::Backlog::new(1).unwrap())
         .map_err(|x| tag!("Failed to listen to socket: {}", x))?;
